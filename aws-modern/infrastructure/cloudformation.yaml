@@ -1,0 +1,707 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Mainframe Modernization Demo - Interest Calculation Infrastructure'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: 'dev'
+    AllowedValues: ['dev', 'test', 'prod']
+    Description: Environment name for resource naming
+  
+  NotificationEmail:
+    Type: String
+    Description: Email address for operational notifications
+    Default: 'admin@company.com'
+  
+  ProcessingSchedule:
+    Type: String
+    Description: Cron expression for monthly processing schedule
+    Default: 'cron(0 2 28-31 * ? *)'  # Last day of month at 2 AM
+
+Resources:
+  # ==========================================
+  # DynamoDB Tables
+  # ==========================================
+  
+  CustomerAccountsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'customer-accounts-${Environment}'
+      BillingMode: ON_DEMAND
+      AttributeDefinitions:
+        - AttributeName: account_no
+          AttributeType: S
+        - AttributeName: account_type
+          AttributeType: S
+        - AttributeName: branch_code
+          AttributeType: S
+        - AttributeName: account_status
+          AttributeType: S
+      KeySchema:
+        - AttributeName: account_no
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: AccountTypeIndex
+          KeySchema:
+            - AttributeName: account_type
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: BranchCodeIndex
+          KeySchema:
+            - AttributeName: branch_code
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: AccountStatusIndex
+          KeySchema:
+            - AttributeName: account_status
+              KeyType: HASH
+          Projection:
+            ProjectionType: KEYS_ONLY
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: MainframeModernization
+        - Key: Component
+          Value: CustomerData
+
+  InterestAuditTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'interest-audit-${Environment}'
+      BillingMode: ON_DEMAND
+      AttributeDefinitions:
+        - AttributeName: audit_id
+          AttributeType: S
+        - AttributeName: processing_date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: audit_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: ProcessingDateIndex
+          KeySchema:
+            - AttributeName: processing_date
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl_timestamp
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: MainframeModernization
+        - Key: Component
+          Value: AuditTrail
+
+  # ==========================================
+  # S3 Buckets
+  # ==========================================
+
+  ValidationReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'mainframe-modernization-reports-${Environment}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldReports
+            Status: Enabled
+            ExpirationInDays: 2555  # 7 years retention for financial records
+          - Id: TransitionToIA
+            Status: Enabled
+            TransitionInDays: 30
+            StorageClass: STANDARD_IA
+          - Id: TransitionToGlacier
+            Status: Enabled
+            TransitionInDays: 365
+            StorageClass: GLACIER
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ReportProcessorFunction.Arn
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: MainframeModernization
+        - Key: Component
+          Value: ReportsStorage
+
+  # ==========================================
+  # IAM Roles and Policies
+  # ==========================================
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'MainframeLambdaRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !GetAtt CustomerAccountsTable.Arn
+                  - !Sub '${CustomerAccountsTable.Arn}/index/*'
+                  - !GetAtt InterestAuditTable.Arn
+                  - !Sub '${InterestAuditTable.Arn}/index/*'
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub '${ValidationReportsBucket}/*'
+        - PolicyName: RDSAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - rds-data:ExecuteStatement
+                  - rds-data:BatchExecuteStatement
+                Resource: !Ref AuroraCluster
+        - PolicyName: SNSPublish
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref NotificationTopic
+        - PolicyName: CloudWatchMetrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+
+  StepFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'MainframeStepFunctionRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaInvoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: 
+                  - !GetAtt InterestCalculatorFunction.Arn
+                  - !GetAtt DataValidatorFunction.Arn
+                  - !GetAtt ControlTotalsFunction.Arn
+        - PolicyName: DynamoDBBackup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:CreateBackup
+                  - dynamodb:RestoreTableFromBackup
+                  - dynamodb:DescribeBackup
+                Resource:
+                  - !GetAtt CustomerAccountsTable.Arn
+        - PolicyName: SNSPublish
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref NotificationTopic
+
+  # ==========================================
+  # Lambda Functions
+  # ==========================================
+
+  InterestCalculatorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'interest-calculator-${Environment}'
+      Runtime: python3.9
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          # Placeholder - replace with actual deployment package
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': 'Function not yet deployed'}
+      Environment:
+        Variables:
+          CUSTOMER_TABLE: !Ref CustomerAccountsTable
+          AUDIT_TABLE: !Ref InterestAuditTable
+          RDS_CLUSTER_ARN: !Sub 'arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${AuroraCluster}'
+          RDS_SECRET_ARN: !Ref AuroraSecret
+          SNS_TOPIC_ARN: !Ref NotificationTopic
+      Timeout: 900  # 15 minutes
+      MemorySize: 1024
+      ReservedConcurrencyLimit: 10
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: MainframeModernization
+        - Key: Component
+          Value: InterestCalculation
+
+  DataValidatorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'data-validator-${Environment}'
+      Runtime: python3.9
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          # Placeholder - replace with actual deployment package
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': 'Function not yet deployed'}
+      Environment:
+        Variables:
+          CUSTOMER_TABLE: !Ref CustomerAccountsTable
+          VALIDATION_BUCKET: !Ref ValidationReportsBucket
+          SNS_TOPIC_ARN: !Ref NotificationTopic
+          RDS_CLUSTER_ARN: !Sub 'arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${AuroraCluster}'
+          RDS_SECRET_ARN: !Ref AuroraSecret
+      Timeout: 300  # 5 minutes
+      MemorySize: 512
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: MainframeModernization
+        - Key: Component
+          Value: DataValidation
+
+  ControlTotalsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'control-totals-generator-${Environment}'
+      Runtime: python3.9
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          # Placeholder - replace with actual deployment package
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': 'Function not yet deployed'}
+      Environment:
+        Variables:
+          CUSTOMER_TABLE: !Ref CustomerAccountsTable
+          AUDIT_TABLE: !Ref InterestAuditTable
+          REPORTS_BUCKET: !Ref ValidationReportsBucket
+      Timeout: 180  # 3 minutes
+      MemorySize: 256
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: MainframeModernization
+        - Key: Component
+          Value: ControlTotals
+
+  ReportProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'report-processor-${Environment}'
+      Runtime: python3.9
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          # Placeholder for S3 event processing
+          def lambda_handler(event, context):
+              print(f"Processing S3 event: {event}")
+              return {'statusCode': 200}
+      Timeout: 60
+      MemorySize: 128
+
+  # ==========================================
+  # RDS Aurora Cluster
+  # ==========================================
+
+  AuroraSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnet group for Aurora cluster
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  AuroraCluster:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      DBClusterIdentifier: !Sub 'mainframe-modernization-${Environment}'
+      Engine: aurora-postgresql
+      EngineVersion: '13.7'
+      MasterUsername: postgres
+      MasterUserPassword: !Ref AuroraSecret
+      DatabaseName: banking
+      BackupRetentionPeriod: 7
+      PreferredBackupWindow: '03:00-04:00'
+      PreferredMaintenanceWindow: 'sun:04:00-sun:05:00'
+      DBSubnetGroupName: !Ref AuroraSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref AuroraSecurityGroup
+      EnableHttpEndpoint: true  # Enable Data API
+      StorageEncrypted: true
+      DeletionProtection: !If [IsProd, true, false]
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: MainframeModernization
+        - Key: Component
+          Value: Database
+
+  AuroraInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub 'mainframe-modernization-instance-${Environment}'
+      DBClusterIdentifier: !Ref AuroraCluster
+      DBInstanceClass: db.r6g.large
+      Engine: aurora-postgresql
+      PubliclyAccessible: false
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  AuroraSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'aurora-master-password-${Environment}'
+      Description: 'Master password for Aurora cluster'
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "postgres"}'
+        GenerateStringKey: 'password'
+        PasswordLength: 32
+        ExcludeCharacters: '"@/\'
+
+  # ==========================================
+  # Step Functions
+  # ==========================================
+
+  BatchOrchestrator:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub 'mainframe-batch-orchestrator-${Environment}'
+      RoleArn: !GetAtt StepFunctionRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Monthly Interest Calculation Batch Orchestrator",
+          "StartAt": "InitializeProcessing",
+          "States": {
+            "InitializeProcessing": {
+              "Type": "Pass",
+              "Parameters": {
+                "processing_date.$": "$$.Execution.Input.processing_date",
+                "dry_run.$": "$$.Execution.Input.dry_run",
+                "execution_id.$": "$$.Execution.Name"
+              },
+              "Next": "PreProcessingValidation"
+            },
+            "PreProcessingValidation": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${DataValidatorFunction}",
+                "Payload": {
+                  "validation_type": "pre_processing",
+                  "reference_date.$": "$.processing_date"
+                }
+              },
+              "Next": "ProcessInterestCalculation"
+            },
+            "ProcessInterestCalculation": {
+              "Type": "Task", 
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${InterestCalculatorFunction}",
+                "Payload": {
+                  "calculation_date.$": "$.processing_date",
+                  "dry_run.$": "$.dry_run"
+                }
+              },
+              "End": true
+            }
+          }
+        }
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: MainframeModernization
+        - Key: Component
+          Value: Orchestration
+
+  # ==========================================
+  # Networking
+  # ==========================================
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub 'MainframeModernization-VPC-${Environment}'
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub 'Private-Subnet-1-${Environment}'
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub 'Private-Subnet-2-${Environment}'
+
+  AuroraSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Aurora cluster
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Lambda functions
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================
+  # SNS and EventBridge
+  # ==========================================
+
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'mainframe-modernization-notifications-${Environment}'
+      DisplayName: 'Mainframe Modernization Notifications'
+      
+  NotificationSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  ScheduledProcessingRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'mainframe-monthly-processing-${Environment}'
+      Description: 'Trigger monthly interest calculation'
+      ScheduleExpression: !Ref ProcessingSchedule
+      State: ENABLED
+      Targets:
+        - Arn: !Ref BatchOrchestrator
+          Id: BatchOrchestratorTarget
+          RoleArn: !GetAtt EventBridgeExecutionRole.Arn
+          Input: !Sub |
+            {
+              "processing_date": "{{ date_format(date, '%Y-%m-%d') }}",
+              "dry_run": false,
+              "triggered_by": "scheduled"
+            }
+
+  EventBridgeExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionExecution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                Resource: !Ref BatchOrchestrator
+
+  # ==========================================
+  # CloudWatch Dashboards and Alarms
+  # ==========================================
+
+  MainframeDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'MainframeModernization-${Environment}'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "properties": {
+                "metrics": [
+                  ["Banking/InterestCalculation", "RecordsProcessed"],
+                  [".", "ProcessingErrors"],
+                  [".", "TotalInterestPaid"]
+                ],
+                "period": 300,
+                "stat": "Sum",
+                "region": "${AWS::Region}",
+                "title": "Interest Calculation Metrics"
+              }
+            },
+            {
+              "type": "log",
+              "properties": {
+                "query": "SOURCE '/aws/lambda/interest-calculator-${Environment}'\n| fields @timestamp, @message\n| filter @message like /ERROR/\n| sort @timestamp desc\n| limit 100",
+                "region": "${AWS::Region}",
+                "title": "Recent Errors"
+              }
+            }
+          ]
+        }
+
+  ProcessingErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'MainframeModernization-ProcessingErrors-${Environment}'
+      AlarmDescription: 'Alert when processing errors occur'
+      MetricName: ProcessingErrors
+      Namespace: Banking/InterestCalculation
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref NotificationTopic
+
+# ==========================================
+# Conditions
+# ==========================================
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, 'prod']
+
+# ==========================================
+# Outputs
+# ==========================================
+
+Outputs:
+  CustomerTableName:
+    Description: 'DynamoDB Customer Accounts Table Name'
+    Value: !Ref CustomerAccountsTable
+    Export:
+      Name: !Sub '${AWS::StackName}-CustomerTable'
+
+  AuditTableName:
+    Description: 'DynamoDB Interest Audit Table Name'  
+    Value: !Ref InterestAuditTable
+    Export:
+      Name: !Sub '${AWS::StackName}-AuditTable'
+
+  ReportsBucketName:
+    Description: 'S3 Reports Bucket Name'
+    Value: !Ref ValidationReportsBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ReportsBucket'
+
+  AuroraClusterEndpoint:
+    Description: 'Aurora Cluster Endpoint'
+    Value: !GetAtt AuroraCluster.Endpoint.Address
+    Export:
+      Name: !Sub '${AWS::StackName}-AuroraEndpoint'
+
+  StepFunctionArn:
+    Description: 'Step Function State Machine ARN'
+    Value: !Ref BatchOrchestrator
+    Export:
+      Name: !Sub '${AWS::StackName}-StepFunction'
+
+  NotificationTopicArn:
+    Description: 'SNS Notification Topic ARN'
+    Value: !Ref NotificationTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-NotificationTopic'
+
+  DashboardURL:
+    Description: 'CloudWatch Dashboard URL'
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${MainframeDashboard}'

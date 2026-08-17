@@ -1,0 +1,383 @@
+{
+  "Comment": "Monthly Interest Calculation Batch Orchestrator - Replaces mainframe JCL workflow",
+  "StartAt": "InitializeProcessing",
+  "States": {
+    "InitializeProcessing": {
+      "Type": "Pass",
+      "Comment": "Initialize processing parameters and logging",
+      "Parameters": {
+        "processing_date.$": "$$.Execution.Input.processing_date",
+        "dry_run.$": "$$.Execution.Input.dry_run",
+        "account_numbers.$": "$$.Execution.Input.account_numbers",
+        "execution_id.$": "$$.Execution.Name",
+        "start_time.$": "$$.State.EnteredTime"
+      },
+      "Next": "PreProcessingValidation"
+    },
+
+    "PreProcessingValidation": {
+      "Type": "Task",
+      "Comment": "Validate customer data before processing - equivalent to mainframe data validation",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "data-validator",
+        "Payload": {
+          "validation_type": "pre_processing",
+          "reference_date.$": "$.processing_date",
+          "account_numbers.$": "$.account_numbers",
+          "create_report": true
+        }
+      },
+      "ResultPath": "$.validation_result",
+      "ResultSelector": {
+        "validation_status.$": "$.Payload.body",
+        "function_result.$": "$.Payload"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "ValidationFailureNotification",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "CheckValidationResults"
+    },
+
+    "CheckValidationResults": {
+      "Type": "Choice",
+      "Comment": "Check if validation passed - stop processing if critical errors found",
+      "Choices": [
+        {
+          "Variable": "$.validation_result.function_result.StatusCode",
+          "NumericEquals": 200,
+          "Next": "BackupCustomerData"
+        }
+      ],
+      "Default": "ValidationFailureNotification"
+    },
+
+    "BackupCustomerData": {
+      "Type": "Task",
+      "Comment": "Create backup of customer data before processing - equivalent to VSAM backup in JCL",
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:createBackup",
+      "Parameters": {
+        "TableName": "customer-accounts",
+        "BackupName.$": "States.Format('customer-backup-{}', $.processing_date)"
+      },
+      "ResultPath": "$.backup_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["DynamoDB.LimitExceededException", "DynamoDB.InternalServerError"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "BackupFailureNotification",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "ProcessInterestCalculation"
+    },
+
+    "ProcessInterestCalculation": {
+      "Type": "Task",
+      "Comment": "Execute main interest calculation - equivalent to COBOL INTCALC program",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "interest-calculator",
+        "Payload": {
+          "account_numbers.$": "$.account_numbers",
+          "calculation_date.$": "$.processing_date",
+          "dry_run.$": "$.dry_run"
+        }
+      },
+      "ResultPath": "$.calculation_result",
+      "ResultSelector": {
+        "calculation_status.$": "$.Payload.body",
+        "function_result.$": "$.Payload"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "CalculationFailureHandling",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "CheckCalculationResults"
+    },
+
+    "CheckCalculationResults": {
+      "Type": "Choice",
+      "Comment": "Check if interest calculation completed successfully",
+      "Choices": [
+        {
+          "Variable": "$.calculation_result.function_result.StatusCode",
+          "NumericEquals": 200,
+          "Next": "PostProcessingValidation"
+        }
+      ],
+      "Default": "CalculationFailureHandling"
+    },
+
+    "PostProcessingValidation": {
+      "Type": "Task",
+      "Comment": "Validate results after processing - equivalent to mainframe reconciliation",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "data-validator",
+        "Payload": {
+          "validation_type": "post_processing",
+          "reference_date.$": "$.processing_date",
+          "account_numbers.$": "$.account_numbers",
+          "create_report": true
+        }
+      },
+      "ResultPath": "$.post_validation_result",
+      "ResultSelector": {
+        "validation_status.$": "$.Payload.body",
+        "function_result.$": "$.Payload"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "PostValidationFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "GenerateControlTotals"
+    },
+
+    "GenerateControlTotals": {
+      "Type": "Task",
+      "Comment": "Generate control totals report - equivalent to mainframe control total step",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "control-totals-generator",
+        "Payload": {
+          "processing_date.$": "$.processing_date",
+          "calculation_results.$": "$.calculation_result",
+          "validation_results.$": "$.post_validation_result"
+        }
+      },
+      "ResultPath": "$.control_totals",
+      "ResultSelector": {
+        "totals.$": "$.Payload.body"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "ProcessingCompleteWithWarnings",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "SendSuccessNotification"
+    },
+
+    "SendSuccessNotification": {
+      "Type": "Task",
+      "Comment": "Send success notification - equivalent to JCL success email step",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationTopic}",
+        "Subject": "Monthly Interest Calculation - SUCCESS",
+        "Message.$": "States.Format('Monthly interest calculation completed successfully.\n\nProcessing Date: {}\nExecution ID: {}\n\nSummary:\n- Records Processed: {}\n- Total Interest Paid: ${}\n- Processing Duration: {} minutes\n\nReports available in S3 validation bucket.\n\nNext Steps:\n- Review validation reports\n- Verify control totals\n- Confirm regulatory compliance\n\nAWS Step Functions Execution: {}', $.processing_date, $.execution_id, $.calculation_result.calculation_status.processed_accounts, $.calculation_result.calculation_status.metrics.total_interest_paid, $.processing_duration_minutes, $.execution_id)"
+      },
+      "ResultPath": "$.notification_result",
+      "Next": "ProcessingCompleteSuccess"
+    },
+
+    "ProcessingCompleteSuccess": {
+      "Type": "Pass",
+      "Comment": "Processing completed successfully",
+      "Parameters": {
+        "status": "SUCCESS",
+        "processing_date.$": "$.processing_date",
+        "execution_id.$": "$.execution_id",
+        "completion_time.$": "$$.State.EnteredTime",
+        "summary": {
+          "records_processed.$": "$.calculation_result.calculation_status.processed_accounts",
+          "validation_passed": true,
+          "backup_created": true,
+          "reports_generated": true
+        }
+      },
+      "End": true
+    },
+
+    "CalculationFailureHandling": {
+      "Type": "Parallel",
+      "Comment": "Handle calculation failure - rollback and notify",
+      "Branches": [
+        {
+          "StartAt": "RestoreFromBackup",
+          "States": {
+            "RestoreFromBackup": {
+              "Type": "Task",
+              "Comment": "Restore from backup if calculation failed",
+              "Resource": "arn:aws:states:::aws-sdk:dynamodb:restoreTableFromBackup",
+              "Parameters": {
+                "BackupArn.$": "$.backup_result.BackupDetails.BackupArn",
+                "TargetTableName": "customer-accounts-restored"
+              },
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Next": "RestoreFailure"
+                }
+              ],
+              "Next": "RestoreSuccess"
+            },
+            "RestoreSuccess": {
+              "Type": "Pass",
+              "Result": {"restore_status": "SUCCESS"},
+              "End": true
+            },
+            "RestoreFailure": {
+              "Type": "Pass",
+              "Result": {"restore_status": "FAILED"},
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultPath": "$.rollback_result",
+      "Next": "SendFailureNotification"
+    },
+
+    "ValidationFailureNotification": {
+      "Type": "Task",
+      "Comment": "Send notification for validation failure",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationTopic}",
+        "Subject": "URGENT: Interest Calculation - VALIDATION FAILED",
+        "Message.$": "States.Format('*** URGENT ACTION REQUIRED ***\n\nMonthly interest calculation FAILED during validation phase.\n\nProcessing Date: {}\nExecution ID: {}\nError: {}\n\nIMMEDIATE STEPS:\n1. Review validation errors in CloudWatch logs\n2. Check customer data integrity\n3. Verify system connectivity\n4. Contact development team\n\nCustomer accounts have NOT been modified.\n\nAWS Step Functions Execution: {}', $.processing_date, $.execution_id, $.error.Error, $.execution_id)"
+      },
+      "Next": "ProcessingFailedValidation"
+    },
+
+    "BackupFailureNotification": {
+      "Type": "Task",
+      "Comment": "Send notification for backup failure",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationTopic}",
+        "Subject": "URGENT: Interest Calculation - BACKUP FAILED",
+        "Message.$": "States.Format('*** URGENT ACTION REQUIRED ***\n\nMonthly interest calculation FAILED during backup phase.\n\nProcessing Date: {}\nExecution ID: {}\nError: {}\n\nRisk: Cannot proceed without backup.\n\nIMMEDIATE STEPS:\n1. Check DynamoDB backup quotas and limits\n2. Verify IAM permissions\n3. Manually create backup if needed\n4. Re-run processing after backup created\n\nAWS Step Functions Execution: {}', $.processing_date, $.execution_id, $.error.Error, $.execution_id)"
+      },
+      "Next": "ProcessingFailedBackup"
+    },
+
+    "SendFailureNotification": {
+      "Type": "Task",
+      "Comment": "Send notification for calculation failure",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationTopic}",
+        "Subject": "URGENT: Interest Calculation - PROCESSING FAILED",
+        "Message.$": "States.Format('*** URGENT ACTION REQUIRED ***\n\nMonthly interest calculation FAILED during processing.\n\nProcessing Date: {}\nExecution ID: {}\nError: {}\nRollback Status: {}\n\nBUSINESS IMPACT:\n- Customer accounts may be in inconsistent state\n- Interest payments may be incomplete\n- Regulatory reporting may be affected\n\nIMMEDIATE STEPS:\n1. Review Lambda function logs\n2. Check data consistency\n3. Verify rollback completed successfully\n4. Assess customer impact\n5. Contact operations manager\n\nEmergency Contact: operations@company.com\n\nAWS Step Functions Execution: {}', $.processing_date, $.execution_id, $.error.Error, $.rollback_result[0].restore_status, $.execution_id)"
+      },
+      "Next": "ProcessingFailedCalculation"
+    },
+
+    "PostValidationFailure": {
+      "Type": "Task",
+      "Comment": "Handle post-processing validation failure",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationTopic}",
+        "Subject": "WARNING: Interest Calculation - POST-VALIDATION ISSUES",
+        "Message.$": "States.Format('Monthly interest calculation completed but post-processing validation found issues.\n\nProcessing Date: {}\nExecution ID: {}\nValidation Error: {}\n\nCalculation completed but requires manual review.\n\nACTION REQUIRED:\n1. Review validation report\n2. Verify calculation accuracy\n3. Check data consistency\n4. Manual reconciliation may be needed\n\nAWS Step Functions Execution: {}', $.processing_date, $.execution_id, $.error.Error, $.execution_id)"
+      },
+      "Next": "ProcessingCompleteWithWarnings"
+    },
+
+    "ProcessingCompleteWithWarnings": {
+      "Type": "Pass",
+      "Comment": "Processing completed with warnings",
+      "Parameters": {
+        "status": "COMPLETED_WITH_WARNINGS",
+        "processing_date.$": "$.processing_date",
+        "execution_id.$": "$.execution_id",
+        "completion_time.$": "$$.State.EnteredTime",
+        "warnings": "Post-processing validation issues detected"
+      },
+      "End": true
+    },
+
+    "ProcessingFailedValidation": {
+      "Type": "Pass",
+      "Comment": "Processing failed during validation",
+      "Parameters": {
+        "status": "FAILED",
+        "failure_reason": "VALIDATION_FAILURE",
+        "processing_date.$": "$.processing_date",
+        "execution_id.$": "$.execution_id",
+        "failure_time.$": "$$.State.EnteredTime"
+      },
+      "End": true
+    },
+
+    "ProcessingFailedBackup": {
+      "Type": "Pass",
+      "Comment": "Processing failed during backup",
+      "Parameters": {
+        "status": "FAILED",
+        "failure_reason": "BACKUP_FAILURE", 
+        "processing_date.$": "$.processing_date",
+        "execution_id.$": "$.execution_id",
+        "failure_time.$": "$$.State.EnteredTime"
+      },
+      "End": true
+    },
+
+    "ProcessingFailedCalculation": {
+      "Type": "Pass",
+      "Comment": "Processing failed during calculation",
+      "Parameters": {
+        "status": "FAILED",
+        "failure_reason": "CALCULATION_FAILURE",
+        "processing_date.$": "$.processing_date", 
+        "execution_id.$": "$.execution_id",
+        "failure_time.$": "$$.State.EnteredTime",
+        "rollback_performed": true
+      },
+      "End": true
+    }
+  }
+}

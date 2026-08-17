@@ -1,0 +1,43 @@
+# Sample VSAM Customer Master File Data
+# Format: Fixed-length records (200 bytes each)
+# This represents what would be extracted from mainframe VSAM files
+
+1234567890JOHN DOE                     123 MAIN STREET                   UNIT 4B                           NEW YORK            NY10001     212-555-1234johndoe@email.com                             SA000000012345000000012000000025001999123120241101A A000000000000100000000120000000000000000000B001USER01
+2345678901JANE SMITH                   456 ELM AVENUE                    APT 2C                            LOS ANGELES         CA90210     213-555-5678janesmith@gmail.com                          SA000000045678000000045000000030001998051520241031A B000000000000075000000015000000000000000000B001USER02  
+3456789012ROBERT JOHNSON               789 OAK BOULEVARD                                                   CHICAGO             IL60601     312-555-9012rjohnson@company.com                         SA000000067890000000067000000022502000032020241015A A000000000000050000000020000000000000000000B002USER01
+4567890123MARY WILLIAMS                321 PINE STREET                   SUITE 101                         HOUSTON             TX77001     713-555-3456mwilliams@email.net                          SA000000089012000000088000000028001997091220241025A B000000000000200000000095000000000000000000B003USER03
+5678901234DAVID BROWN                  654 CEDAR LANE                                                      PHOENIX             AZ85001     602-555-7890dbrown@yahoo.com                             SA000000123456000000122000000032502001071120241110A A000000000000300000000150000000000000000000B002USER02
+6789012345SUSAN DAVIS                  987 BIRCH ROAD                    FLOOR 3                           PHILADELPHIA        PA19101     215-555-2345sdavis@hotmail.com                           SA000000156789000000156000000027001999042120241020A B000000000000125000000035000000000000000000B001USER01
+7890123456MICHAEL MILLER               147 MAPLE DRIVE                                                     SAN ANTONIO         TX78201     210-555-6789mmiller@gmail.com                            SA000000234567000000233000000031501998121520241105A A000000000000175000000065000000000000000000B003USER02
+8901234567LISA WILSON                  258 WALNUT STREET                 UNIT B                            SAN DIEGO           CA92101     619-555-0123lwilson@email.com                            SA000000345678000000344000000029001997030120241012A B000000000000250000000110000000000000000000B002USER03
+9012345678CHRISTOPHER MOORE            369 CHERRY AVENUE                                                   DALLAS              TX75201     214-555-4567cmoore@company.net                           SA000000456789000000455000000026502000092520241028A A000000000000090000000025000000000000000000B001USER01
+0123456789PATRICIA TAYLOR             741 SPRUCE BOULEVARD               APT 15A                           AUSTIN              TX73301     512-555-8901ptaylor@yahoo.com                            SA000000567890000000566000000033001999080320241115A B000000000000400000000185000000000000000000B003USER02
+
+# Legend for fixed-length record format:
+# Positions 1-10:    Account Number (PIC X(10))
+# Positions 11-40:   Customer Name (PIC X(30))  
+# Positions 41-75:   Address Line 1 (PIC X(35))
+# Positions 76-110:  Address Line 2 (PIC X(35))
+# Positions 111-130: City (PIC X(20))
+# Positions 131-132: State (PIC X(2))
+# Positions 133-142: ZIP Code (PIC X(10))
+# Positions 143-154: Phone Number (PIC X(12))
+# Positions 155-204: Email Address (PIC X(50))
+# Positions 205-206: Account Type (PIC X(2)) - SA=Savings, CA=Checking, MM=Money Market, CD=Certificate
+# Positions 207-218: Current Balance (PIC 9(11)V99 COMP-3) - stored as 12 digits
+# Positions 219-230: Available Balance (PIC 9(11)V99 COMP-3) - stored as 12 digits  
+# Positions 231-235: Interest Rate (PIC 9V9(4) COMP-3) - stored as 5 digits (e.g., 02500 = 2.5%)
+# Positions 236-243: Open Date (PIC X(8)) - YYYYMMDD format
+# Positions 244-251: Last Activity Date (PIC X(8)) - YYYYMMDD format
+# Position 252:      Account Status (PIC X(1)) - A=Active, I=Inactive, C=Closed, F=Frozen
+# Position 253:      Credit Rating (PIC X(1)) - A=Excellent, B=Good, C=Fair, D=Poor
+# Positions 254-265: Overdraft Limit (PIC 9(7)V99 COMP-3) - stored as 10 digits
+# Positions 266-270: Monthly Fee (PIC 9(5)V99 COMP-3) - stored as 7 digits
+# Positions 271-281: YTD Interest (PIC 9(9)V99 COMP-3) - stored as 11 digits
+# Positions 282-289: YTD Fees (PIC 9(7)V99 COMP-3) - stored as 8 digits
+# Positions 290-293: Branch Code (PIC X(4))
+# Positions 294-299: Officer ID (PIC X(6))
+# Positions 300-307: Filler (PIC X(8))
+
+# Note: In actual VSAM files, COMP-3 fields would be packed decimal format
+# This sample shows the unpacked decimal representation for readability

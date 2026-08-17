@@ -1,0 +1,35 @@
+name: Demo Test
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  test-demo:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Set up Python 3.9
+      uses: actions/setup-python@v3
+      with:
+        python-version: 3.9
+    
+    - name: Test instant demo
+      run: |
+        cd demo
+        python instant-demo.py
+    
+    - name: Test quick demo
+      run: |
+        cd demo
+        python quick-demo.py
+    
+    - name: Validate COBOL syntax
+      run: |
+        echo "COBOL files syntax check (basic)"
+        grep -n "IDENTIFICATION DIVISION" legacy/cobol/*.cob
+        grep -n "PROCEDURE DIVISION" legacy/cobol/*.cob
